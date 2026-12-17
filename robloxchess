@@ -1,0 +1,1021 @@
+-- Kay was here Lol
+
+pcall(function()
+	game:GetService("StarterGui"):SetCore("SendNotification", {
+		Title = "FishHelper",
+		Text = "Originally created by Ginour and extended by FishNamedKay",
+		Duration = 8,
+	})
+end)
+print("FishHelper - Originally created by Ginour and extended by FishNamedKay")
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local ENV = (getgenv and getgenv()) or _G
+
+local CFG = {
+	ENABLED = true,
+	SHOW_ARROWS = true,
+	SHOW_BAD = true,
+	QUICK = 0.15,
+	ROUNDS = { { 99, 0.015 }, { 8, 0.1 }, { 3, 0.6 } },
+	DEPTH = 14,
+	NEAR = 60,
+	GREAT_GAP = 150,
+	BRILLIANT_GAP = 30,
+	WINNING = 400,
+	LOSING = -150,
+	SAC = 2,
+	PONDER = true,
+}
+
+local VAL = { [0] = 0, 1, 3, 3, 5, 9, 0 }
+local PROMO, NONE = { 5, 4, 3, 2 }, { false }
+local PROMO_LETTER = { [5] = "Q", [4] = "R", [3] = "B", [2] = "N" }
+local STALE = {}
+
+local COLORS = {
+	book      = { Color3.fromRGB(168, 130, 86),  "B"  }, -- Livro de abertura (marrom/dourado)
+	brilliant = { Color3.fromRGB(27, 172, 166),  "!!" }, -- Brilhante (ciano/azul-esverdeado)
+	great     = { Color3.fromRGB(58, 128, 235),  "!"  }, -- Ótimo / Great (azul)
+	excellent = { Color3.fromRGB(145, 220, 110), "2"  }, -- Excelente (verde mais claro)
+	best      = { Color3.fromRGB(150, 188, 75),  "★"  }, -- Melhor lance (verde com estrelinha)
+	good      = { Color3.fromRGB(120, 175, 90),  "✓"  }, -- Bom (verde suave)
+	inacc     = { Color3.fromRGB(240, 200, 60),  "?"  }, -- Imprecisão (amarelo)
+	mistake   = { Color3.fromRGB(235, 130, 40),  "??" }, -- Erro / Mistake (laranja)
+	blunder   = { Color3.fromRGB(215, 55, 50),   "#"  }, -- Blunder (vermelho)
+}
+
+if ENV.__FishHelperStop then pcall(ENV.__FishHelperStop) end
+
+local lp = Players.LocalPlayer
+local alive, layer, folder, ui = true, nil, nil, nil
+local bestMove, apiRef = nil, nil
+
+ENV.__FishHelperStop = function()
+	alive = false
+	bestMove = nil
+	if layer then layer:Destroy() end
+	if folder then folder:Destroy() end
+	if ui and ui.gui then ui.gui:Destroy() end
+end
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+
+------------------------------------------------------------
+-- EVAL BAR + ACCURACY + CONTROLS
+------------------------------------------------------------
+local stats = { [1] = { sum = 0, n = 0 }, [-1] = { sum = 0, n = 0 } }
+local pending, curId, myColor = nil, nil, nil
+
+local function winPct(cp)
+	cp = math.clamp(cp, -1000, 1000)
+	return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * cp)) - 1)
+end
+
+local function accOf(before, after)
+	local d = math.max(0, winPct(before) - winPct(after))
+	return math.clamp(103.1668 * math.exp(-0.04354 * d) - 3.1669, 0, 100), d
+end
+
+local function rate(d)
+	if d < 2  then return "Best",       COLORS.best[1]      end
+	if d < 5  then return "Excellent",  COLORS.excellent[1] end
+	if d < 10 then return "Inaccuracy", COLORS.inacc[1]     end
+	if d < 20 then return "Mistake",    COLORS.mistake[1]   end
+	return "Blunder", COLORS.blunder[1]
+end
+
+local function fmtEval(w)
+	if w > 29800 then return "M" .. math.ceil((30001 - w) / 2) end
+	if w < -29800 then return "-M" .. math.ceil((30001 + w) / 2) end
+	return string.format("%+.1f", w / 100)
+end
+
+local function triggerBestMove()
+	if not bestMove or not apiRef then return false end
+	local ok = pcall(function()
+		return apiRef:Invoke("play", bestMove.f, bestMove.t, bestMove.p)
+	end)
+	if ok then return true end
+	local ok2 = pcall(function()
+		return apiRef:Invoke("move", bestMove.f, bestMove.t, bestMove.p)
+	end)
+	return ok2
+end
+
+local function buildUI()
+	if ui and ui.gui.Parent then return ui end
+	local g = make("ScreenGui", { Name = "FishHelperUI", ResetOnSpawn = false, DisplayOrder = 50 }, nil)
+	local ok = pcall(function() g.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+	if not ok or not g.Parent then g.Parent = lp:WaitForChild("PlayerGui") end
+
+	local panel = make("Frame", {
+		Size = UDim2.fromOffset(174, 272),
+		Position = UDim2.new(0, 10, 0.32, 0),
+		BackgroundColor3 = Color3.fromRGB(17, 17, 21),
+		BackgroundTransparency = 0.06,
+		BorderSizePixel = 0,
+	}, g)
+	make("UICorner", { CornerRadius = UDim.new(0, 10) }, panel)
+	make("UIStroke", {
+		Color = Color3.fromRGB(255, 255, 255),
+		Transparency = 0.88,
+		Thickness = 1,
+	}, panel)
+
+	-- Arrastar painel
+	local dragging, dragStart, startPos = false, nil, nil
+	panel.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = panel.Position
+		end
+	end)
+	panel.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			panel.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+
+	-- Barra vertical de avaliação
+	local bar = make("Frame", {
+		Position = UDim2.fromOffset(10, 10),
+		Size = UDim2.fromOffset(18, 252),
+		BackgroundColor3 = Color3.fromRGB(30, 30, 36),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+	}, panel)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, bar)
+
+	local fill = make("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromScale(1, 0.5),
+		BackgroundColor3 = Color3.fromRGB(242, 244, 248),
+		BorderSizePixel = 0,
+	}, bar)
+
+	local function divider(y)
+		return make("Frame", {
+			Position = UDim2.fromOffset(36, y),
+			Size = UDim2.fromOffset(128, 1),
+			BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+			BackgroundTransparency = 0.92,
+			BorderSizePixel = 0,
+		}, panel)
+	end
+
+	local function miniLabel(x, y, w, h, size, text, font, col)
+		return make("TextLabel", {
+			Position = UDim2.fromOffset(x, y),
+			Size = UDim2.fromOffset(w, h),
+			BackgroundTransparency = 1,
+			Font = font or Enum.Font.Gotham,
+			TextSize = size,
+			TextColor3 = col or Color3.fromRGB(235, 235, 242),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Center,
+			TextWrapped = true,
+			Text = text,
+		}, panel)
+	end
+
+	local function smallBtn(x, y, w, h, text, bg)
+		local b = make("TextButton", {
+			Position = UDim2.fromOffset(x, y),
+			Size = UDim2.fromOffset(w, h),
+			BackgroundColor3 = bg or Color3.fromRGB(36, 36, 44),
+			BorderSizePixel = 0,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			TextColor3 = Color3.fromRGB(235, 235, 242),
+			Text = text,
+		}, panel)
+		make("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+		return b
+	end
+
+	local evalText = miniLabel(36, 8, 72, 26, 20, "0.0", Enum.Font.GothamBold, Color3.new(1, 1, 1))
+	local cfgBtn = smallBtn(112, 9, 28, 22, "CFG", Color3.fromRGB(44, 46, 58))
+	local minBtn = smallBtn(144, 9, 20, 22, "-", Color3.fromRGB(38, 38, 46))
+
+	-- Página principal (Stats + Ações)
+	local mainPage = make("Frame", {
+		Position = UDim2.fromOffset(36, 36),
+		Size = UDim2.fromOffset(128, 226),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, panel)
+
+	local div1 = divider(36)
+	local wAcc = make("TextLabel", {
+		Position = UDim2.fromOffset(0, 4),
+		Size = UDim2.fromOffset(128, 34),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		TextColor3 = Color3.fromRGB(215, 218, 226),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextWrapped = true,
+		Text = "White\n--",
+	}, mainPage)
+
+	local bAcc = make("TextLabel", {
+		Position = UDim2.fromOffset(0, 40),
+		Size = UDim2.fromOffset(128, 34),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		TextColor3 = Color3.fromRGB(215, 218, 226),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextWrapped = true,
+		Text = "Black\n--",
+	}, mainPage)
+
+	local lastLbl = make("TextLabel", {
+		Position = UDim2.fromOffset(0, 78),
+		Size = UDim2.fromOffset(128, 32),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextColor3 = Color3.fromRGB(235, 235, 242),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextWrapped = true,
+		Text = "Last: --",
+	}, mainPage)
+
+	local function pageBtn(y, h, text, bg)
+		local b = make("TextButton", {
+			Position = UDim2.fromOffset(0, y),
+			Size = UDim2.fromOffset(128, h),
+			BackgroundColor3 = bg,
+			BorderSizePixel = 0,
+			Font = Enum.Font.GothamBold,
+			TextSize = 12,
+			TextColor3 = Color3.new(1, 1, 1),
+			Text = text,
+		}, mainPage)
+		make("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+		return b
+	end
+
+	local toggleBtn = pageBtn(116, 26, "Active: ON", Color3.fromRGB(58, 128, 92))
+	local playBtn = pageBtn(148, 26, "Play Best", Color3.fromRGB(58, 108, 185))
+	local resetBtn = pageBtn(180, 24, "Reset Stats", Color3.fromRGB(45, 45, 54))
+
+	-- Página de configurações (QoL)
+	local cfgPage = make("Frame", {
+		Position = UDim2.fromOffset(36, 36),
+		Size = UDim2.fromOffset(128, 226),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Visible = false,
+	}, panel)
+
+	local function makeToggle(y, labelText, initial, onChange)
+		local row = make("TextButton", {
+			Position = UDim2.fromOffset(0, y),
+			Size = UDim2.fromOffset(128, 28),
+			BackgroundColor3 = Color3.fromRGB(32, 32, 40),
+			BorderSizePixel = 0,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			TextColor3 = Color3.fromRGB(235, 235, 242),
+			Text = labelText .. ": " .. (initial and "ON" or "OFF"),
+		}, cfgPage)
+		make("UICorner", { CornerRadius = UDim.new(0, 6) }, row)
+		local state = initial
+		row.Activated:Connect(function()
+			state = not state
+			onChange(state)
+			row.Text = labelText .. ": " .. (state and "ON" or "OFF")
+			row.BackgroundColor3 = state and Color3.fromRGB(42, 68, 54) or Color3.fromRGB(32, 32, 40)
+		end)
+		return row
+	end
+
+	local arrowsRow = makeToggle(6, "Arrows", CFG.SHOW_ARROWS, function(v)
+		CFG.SHOW_ARROWS = v
+		if not v then
+			if layer then layer:ClearAllChildren() end
+			if folder then folder:ClearAllChildren() end
+		end
+	end)
+
+	local badRow = makeToggle(40, "Bad Arrows", CFG.SHOW_BAD, function(v)
+		CFG.SHOW_BAD = v
+	end)
+
+	local ponderRow = makeToggle(74, "Ponder", CFG.PONDER, function(v)
+		CFG.PONDER = v
+	end)
+
+	local statusHint = make("TextLabel", {
+		Position = UDim2.fromOffset(0, 114),
+		Size = UDim2.fromOffset(128, 70),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextColor3 = Color3.fromRGB(165, 168, 180),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextWrapped = true,
+		Text = "Drag panel to move.\nPlay Best executes top move if supported by board API.",
+	}, cfgPage)
+
+	local backBtn = make("TextButton", {
+		Position = UDim2.fromOffset(0, 192),
+		Size = UDim2.fromOffset(128, 24),
+		BackgroundColor3 = Color3.fromRGB(52, 54, 66),
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextColor3 = Color3.new(1, 1, 1),
+		Text = "Back",
+	}, cfgPage)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, backBtn)
+
+	local function syncActiveBtn()
+		toggleBtn.Text = CFG.ENABLED and "Active: ON" or "Active: OFF"
+		toggleBtn.BackgroundColor3 = CFG.ENABLED and Color3.fromRGB(58, 128, 92) or Color3.fromRGB(145, 55, 55)
+	end
+
+	toggleBtn.Activated:Connect(function()
+		CFG.ENABLED = not CFG.ENABLED
+		syncActiveBtn()
+		if not CFG.ENABLED then
+			if layer then layer:ClearAllChildren() end
+			if folder then folder:ClearAllChildren() end
+		end
+	end)
+
+	playBtn.Activated:Connect(function()
+		if not CFG.ENABLED then return end
+		local okPlay = triggerBestMove()
+		playBtn.Text = okPlay and "Played!" or "No API"
+		task.delay(0.8, function()
+			if playBtn and playBtn.Parent then playBtn.Text = "Play Best" end
+		end)
+	end)
+
+	resetBtn.Activated:Connect(function()
+		stats[1].sum, stats[1].n, stats[-1].sum, stats[-1].n = 0, 0, 0, 0
+		pending = nil
+		lastLbl.Text = "Last: --"
+		lastLbl.TextColor3 = Color3.fromRGB(235, 235, 242)
+		if ui then
+			for color, lab in pairs({ [1] = ui.wAcc, [-1] = ui.bAcc }) do
+				local name = color == 1 and "White" or "Black"
+				if myColor == color then name = name .. " (you)" end
+				lab.Text = name .. "\n--"
+			end
+		end
+	end)
+
+	local inCfg = false
+	local function setPage(showCfg)
+		inCfg = showCfg
+		mainPage.Visible = not showCfg
+		cfgPage.Visible = showCfg
+		cfgBtn.BackgroundColor3 = showCfg and Color3.fromRGB(75, 110, 175) or Color3.fromRGB(44, 46, 58)
+	end
+
+	cfgBtn.Activated:Connect(function()
+		setPage(not inCfg)
+	end)
+	backBtn.Activated:Connect(function()
+		setPage(false)
+	end)
+
+	local minimized = false
+	minBtn.Activated:Connect(function()
+		minimized = not minimized
+		bar.Visible = not minimized
+		div1.Visible = not minimized
+		cfgBtn.Visible = not minimized
+		mainPage.Visible = (not minimized) and (not inCfg)
+		cfgPage.Visible = (not minimized) and inCfg
+		if minimized then
+			panel.Size = UDim2.fromOffset(132, 38)
+			evalText.Position = UDim2.fromOffset(10, 6)
+			evalText.Size = UDim2.fromOffset(86, 26)
+			minBtn.Position = UDim2.fromOffset(102, 8)
+			minBtn.Text = "+"
+		else
+			panel.Size = UDim2.fromOffset(174, 272)
+			evalText.Position = UDim2.fromOffset(36, 8)
+			evalText.Size = UDim2.fromOffset(72, 26)
+			minBtn.Position = UDim2.fromOffset(144, 9)
+			minBtn.Text = "-"
+		end
+	end)
+
+	ui = {
+		gui = g,
+		fill = fill,
+		evalText = evalText,
+		wAcc = wAcc,
+		bAcc = bAcc,
+		lastLbl = lastLbl,
+	}
+	return ui
+end
+
+local function setEval(score, turn, color)
+	if not alive or not CFG.ENABLED then return end
+	local u = buildUI()
+	local w = score * turn
+	local share = 1 / (1 + math.exp(-0.00368208 * math.clamp(w, -1500, 1500)))
+	local flip = color == -1
+	u.fill.AnchorPoint = flip and Vector2.new(0, 0) or Vector2.new(0, 1)
+	u.fill.Position = flip and UDim2.fromScale(0, 0) or UDim2.fromScale(0, 1)
+	TweenService:Create(u.fill, TweenInfo.new(0.25), { Size = UDim2.fromScale(1, share) }):Play()
+	u.evalText.Text = fmtEval(w)
+end
+
+local function refreshAcc()
+	local u = buildUI()
+	for color, lab in pairs({ [1] = u.wAcc, [-1] = u.bAcc }) do
+		local st = stats[color]
+		local name = color == 1 and "White" or "Black"
+		if myColor == color then name = name .. " (you)" end
+		lab.Text = name .. "\n" .. (st.n > 0 and string.format("%.1f%%", st.sum / st.n) or "--")
+	end
+end
+
+local function resetStats()
+	stats[1].sum, stats[1].n, stats[-1].sum, stats[-1].n = 0, 0, 0, 0
+	pending = nil
+	if ui and ui.gui.Parent then
+		ui.lastLbl.Text = "Last: --"
+		ui.lastLbl.TextColor3 = Color3.fromRGB(235, 235, 242)
+	end
+	refreshAcc()
+end
+
+local function record(turn, before, after)
+	local acc, d = accOf(before, after)
+	stats[turn].sum = stats[turn].sum + acc
+	stats[turn].n = stats[turn].n + 1
+	local u = buildUI()
+	local text, col = rate(d)
+	u.lastLbl.Text = "Last (" .. (turn == 1 and "W" or "B") .. "): " .. text
+	u.lastLbl.TextColor3 = col
+	refreshAcc()
+end
+
+local function track(s, ply, top)
+	if not top then
+		pending = nil
+		return
+	end
+	if pending and pending.id == s.id and pending.ply == ply - 1 then
+		record(pending.turn, pending.score, -top)
+	end
+	pending = { id = s.id, ply = ply, turn = s.turn, score = top }
+end
+
+------------------------------------------------------------
+-- BOARD ARROWS
+------------------------------------------------------------
+local function labelOf(a)
+	if a.mate then return "M" .. a.mate end
+	local c = COLORS[a.kind] or COLORS.best
+	return c[2] .. (PROMO_LETTER[a.p] and ("=" .. PROMO_LETTER[a.p]) or "")
+end
+
+local function getLayer()
+	if layer and layer.Parent then return layer end
+	local b = lp.PlayerGui:FindFirstChild("Board2D")
+	local sq = b and b:FindFirstChild("Squares", true)
+	if not sq then return end
+	layer = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 9 }, sq)
+	return layer
+end
+
+local function point(i, flip)
+	local x, y = (i - 1) % 8, (i - 1) // 8
+	if flip then x = 7 - x else y = 7 - y end
+	return Vector2.new((x + 0.5) / 8, (y + 0.5) / 8)
+end
+
+local function draw2(list, flip)
+	local l = getLayer()
+	if not l then return end
+	l:ClearAllChildren()
+	for _, a in ipairs(list or {}) do
+		local c = COLORS[a.kind] or COLORS.best
+		local transp = (a.rank == 1) and 0.1 or (a.rank == 2 and 0.4 or 0.6)
+		local z = (a.rank == 1) and 11 or 9
+		local p0, p1 = point(a.f, flip), point(a.t, flip)
+		local d = p1 - p0
+		local body = math.max(0, d.Magnitude - 0.045)
+		local mid = p0 + d.Unit * (body / 2)
+		local tip = p0 + d.Unit * (d.Magnitude - 0.025)
+		local rot = math.deg(math.atan2(d.Y, d.X))
+		local shaft = make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(mid.X, mid.Y),
+			Size = UDim2.new(body, 0, 0.024, 0),
+			Rotation = rot,
+			BackgroundColor3 = c[1],
+			BackgroundTransparency = transp,
+			BorderSizePixel = 0,
+			ZIndex = z,
+		}, l)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, shaft)
+		make("TextLabel", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(tip.X, tip.Y),
+			Size = UDim2.fromScale(0.075, 0.075),
+			Rotation = rot + 90,
+			BackgroundTransparency = 1,
+			TextScaled = true,
+			Text = utf8.char(9650),
+			TextColor3 = c[1],
+			TextTransparency = transp,
+			ZIndex = z,
+		}, l)
+		local badge = make("TextLabel", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(p1.X + 0.05, p1.Y - 0.05),
+			Size = UDim2.fromScale(0.07, 0.07),
+			BackgroundColor3 = c[1],
+			BackgroundTransparency = (a.rank == 1) and 0 or 0.25,
+			BorderSizePixel = 0,
+			TextScaled = true,
+			Font = Enum.Font.GothamBold,
+			Text = labelOf(a),
+			TextColor3 = Color3.new(1, 1, 1),
+			ZIndex = z + 1,
+		}, l)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, badge)
+	end
+end
+
+local function tableInfo(id)
+	local root = workspace:FindFirstChild("ChessTables")
+	if not root then return end
+	for _, m in ipairs(root:GetChildren()) do
+		if m:GetAttribute("TableId") == id then
+			local board = m:FindFirstChild("Board")
+			if not board then return end
+			local surface = board.Size.Y / 2 + 0.02
+			local sqs = m:FindFirstChild("Squares")
+			local p = sqs and sqs:FindFirstChildWhichIsA("BasePart")
+			if p then surface = board.CFrame:PointToObjectSpace(p.Position + p.CFrame.UpVector * p.Size.Y / 2).Y + 0.002 end
+			return board, m:GetAttribute("SquareSize") or 0.375, surface
+		end
+	end
+end
+
+local function draw3(list, s)
+	if not (folder and folder.Parent) then
+		if not list then return end
+		folder = make("Folder", { Name = "FishHelper" }, workspace)
+	end
+	folder:ClearAllChildren()
+	if not (list and s) then return end
+	local board, sq, surface = tableInfo(s.id)
+	if not board then return end
+	local up = board.CFrame.UpVector
+	local function at(i)
+		return (board.CFrame * CFrame.new(((i - 1) % 8 + 1 - 4.5) * sq, surface, -((i - 1) // 8 + 1 - 4.5) * sq)).Position + up * 0.02
+	end
+	for _, a in ipairs(list) do
+		local c = COLORS[a.kind] or COLORS.best
+		local p0, p1 = at(a.f), at(a.t)
+		local dir = (p1 - p0).Unit
+		local side = dir:Cross(up).Unit
+		local hl, hw = sq * 0.42, sq * 0.5
+		local body = math.max(0.01, (p1 - p0).Magnitude - hl - sq * 0.12)
+		local start = p0 + dir * (sq * 0.12)
+		local model = make("Model", {}, folder)
+		make("Highlight", {
+			FillColor = c[1],
+			FillTransparency = (a.rank == 1) and 0.1 or 0.35,
+			OutlineTransparency = 1,
+			DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+			Adornee = model,
+		}, model)
+		local function part(class, size, cf)
+			return make(class, {
+				Anchored = true,
+				CanCollide = false,
+				CanQuery = false,
+				CanTouch = false,
+				CastShadow = false,
+				Material = Enum.Material.SmoothPlastic,
+				Color = c[1],
+				Size = size,
+				CFrame = cf,
+			}, model)
+		end
+		local shaft = part("Part", Vector3.new(sq * 0.17, 0.008, body), CFrame.lookAt(start + dir * (body / 2), start + dir * body, up))
+		local headC = start + dir * body + dir * (hl / 2)
+		part("WedgePart", Vector3.new(0.008, hw / 2, hl), CFrame.fromMatrix(headC - side * (hw / 4), up, -side, -dir))
+		part("WedgePart", Vector3.new(0.008, hw / 2, hl), CFrame.fromMatrix(headC + side * (hw / 4), -up, side, -dir))
+		local tag = make("BillboardGui", {
+			Size = UDim2.fromOffset(30, 26),
+			AlwaysOnTop = true,
+			Adornee = shaft,
+			StudsOffsetWorldSpace = Vector3.new(0, 0.3, 0),
+		}, shaft)
+		local text = make("TextLabel", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = c[1],
+			TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBold,
+			TextSize = 15,
+			Text = labelOf(a),
+		}, tag)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, text)
+	end
+end
+
+local function draw(list, s)
+	if not alive then return end
+	if not CFG.ENABLED or not CFG.SHOW_ARROWS then
+		draw2(nil, false)
+		draw3(nil, nil)
+		return
+	end
+	local b = lp.PlayerGui:FindFirstChild("Board2D")
+	local two = b and b.Enabled
+	draw2(two and list or nil, s and s.color == -1)
+	draw3(not two and list or nil, s)
+end
+
+------------------------------------------------------------
+-- ENGINE HELPERS
+------------------------------------------------------------
+local function findModule(name)
+	for _, root in ipairs({ RS, game }) do
+		for _, d in ipairs(root:GetDescendants()) do
+			if d.Name == name and d:IsA("ModuleScript") then return d end
+		end
+	end
+end
+
+local function inferCastle(b)
+	local c = 0
+	if b[5] == 6 then
+		if b[8] == 4 then c = c + 1 end
+		if b[1] == 4 then c = c + 2 end
+	end
+	if b[61] == -6 then
+		if b[64] == -4 then c = c + 4 end
+		if b[57] == -4 then c = c + 8 end
+	end
+	return c
+end
+
+local function inferEP(s)
+	local l = s.last
+	if l and l.from and l.to and math.abs(l.to - l.from) == 16 and math.abs(s.board[l.to] or 0) == 1 then
+		return (l.from + l.to) // 2
+	end
+end
+
+local function after(b, f, t, promo)
+	local n = table.clone(b)
+	local p = n[f]
+	local sign = p > 0 and 1 or -1
+	local kind = math.abs(p)
+	if kind == 6 and math.abs(t - f) == 2 then
+		local rf, rt = t > f and f + 3 or f - 4, t > f and f + 1 or f - 1
+		n[rt], n[rf] = n[rf], 0
+	elseif kind == 1 and (t - f) % 8 ~= 0 and (n[t] or 0) == 0 then
+		n[t - 8 * sign] = 0
+	end
+	n[t], n[f] = p, 0
+	if kind == 1 and (t > 56 or t < 9) then n[t] = (promo or 5) * sign end
+	return n
+end
+
+local function sameBoard(a, b)
+	for i = 1, 64 do
+		if (a[i] or 0) ~= (b[i] or 0) then return false end
+	end
+	return true
+end
+
+------------------------------------------------------------
+-- MAIN
+------------------------------------------------------------
+task.spawn(function()
+	buildUI()
+	refreshAcc()
+
+	local mod = findModule("ReviewEngine")
+	if not mod then return warn("FishHelper: ReviewEngine not found") end
+	local ok, RE = pcall(require, mod)
+	if not ok then return warn("FishHelper: ReviewEngine failed to load") end
+	local bm = findModule("OpeningBook")
+	local okb, book = pcall(function() return bm and require(bm) end)
+	if not okb then book = nil end
+	local api = lp:WaitForChild("PlayerGui"):WaitForChild("Board2DApi", 60)
+	if not api then return warn("FishHelper: Board2DApi not found") end
+	apiRef = api
+
+	local cur, nps = nil, 30000
+	local lastYield = os.clock()
+	local function slice()
+		if os.clock() - lastYield > 0.03 then
+			task.wait()
+			lastYield = os.clock()
+			local c = api:Invoke("state")
+			if not (c and c.id == cur.id and (c.ply or 0) == (cur.ply or 0)) then error(STALE) end
+		end
+	end
+
+	local function show(list)
+		if list and list[1] then
+			bestMove = { f = list[1].f, t = list[1].t, p = list[1].p }
+		end
+		local c = api:Invoke("state")
+		if c and c.id == cur.id and (c.ply or 0) == (cur.ply or 0) then draw(list, cur) end
+	end
+
+	local function legal(from, to)
+		local list = api:Invoke("targets", from)
+		if type(list) == "table" then
+			for _, sq in ipairs(list) do
+				if sq == to then return true end
+			end
+		end
+		return false
+	end
+
+	local function think(sec)
+		local t0 = os.clock()
+		local raw, sc, _, nodes = RE.search(math.max(300, sec * nps / 2), CFG.DEPTH, nil, slice)
+		local dt = os.clock() - t0
+		if dt > 0.05 and nodes and nodes > 0 then nps = nps * 0.6 + nodes / dt * 0.4 end
+		return raw, sc
+	end
+
+	local function score(m, sec)
+		RE.play(m)
+		local _, sc = think(sec)
+		RE.takeBack(m)
+		return -sc
+	end
+
+	local function sacrifice(s, c)
+		local pv = VAL[math.abs(s.board[c.f])]
+		if pv < 3 then return false end
+		local gain = VAL[math.abs(s.board[c.t] or 0)]
+		local loss = 0
+		RE.play(c.m)
+		for o = 1, 64 do
+			if (s.board[o] or 0) * s.turn < 0 then
+				local r = RE.find(o, c.t)
+				if r then
+					RE.play(r)
+					local back = 0
+					for q = 1, 64 do
+						if (s.board[q] or 0) * s.turn > 0 and RE.find(q, c.t) then
+							back = VAL[math.abs(s.board[o])]
+							break
+						end
+					end
+					RE.takeBack(r)
+					loss = math.max(loss, pv - back)
+				end
+			end
+		end
+		RE.takeBack(c.m)
+		return loss - gain >= CFG.SAC
+	end
+
+	local function classify(s, list)
+		local out, top = {}, list[1]
+		local used = {}
+
+		-- 1. Melhores lances (até 3)
+		for i = 1, math.min(3, #list) do
+			local c = list[i]
+			if top.s - c.s <= CFG.NEAR then
+				local kind = (i == 1) and "best" or "excellent"
+				if c.s >= CFG.LOSING and top.s <= CFG.WINNING and top.s - c.s <= CFG.BRILLIANT_GAP and sacrifice(s, c) then
+					kind = "brilliant"
+				elseif i == 1 and list[2] and top.s - list[2].s >= CFG.GREAT_GAP then
+					kind = "great"
+				end
+				out[#out + 1] = {
+					f = c.f,
+					t = c.t,
+					p = c.p,
+					kind = kind,
+					rank = i,
+					score = c.s,
+					mate = c.s > 29800 and math.ceil((30001 - c.s) / 2) or nil,
+				}
+				used[i] = true
+			end
+		end
+
+		-- 2. Até 2 lances piores (1 mistake/erro + 1 blunder)
+		if CFG.SHOW_BAD then
+			local topPct = winPct(top.s)
+			local hasMistake, hasBlunder = false, false
+
+			for i = #list, 2, -1 do
+				if hasMistake and hasBlunder then break end
+				if not used[i] then
+					local c = list[i]
+					local drop = topPct - winPct(c.s)
+
+					if not hasBlunder and drop >= 20 then
+						hasBlunder = true
+						out[#out + 1] = {
+							f = c.f,
+							t = c.t,
+							p = c.p,
+							kind = "blunder", -- vermelho (#)
+							rank = 5,
+							score = c.s,
+						}
+					elseif not hasMistake and drop >= 10 and drop < 20 then
+						hasMistake = true
+						out[#out + 1] = {
+							f = c.f,
+							t = c.t,
+							p = c.p,
+							kind = "mistake", -- laranja (??)
+							rank = 4,
+							score = c.s,
+						}
+					end
+				end
+			end
+		end
+
+		return out
+	end
+
+	local function byScore(a, b)
+		if a.r ~= b.r then return a.r > b.r end
+		return a.s > b.s
+	end
+
+	local function analyse(tgt, emit, real, onScore)
+		RE.setBoard(tgt.board, tgt.turn, inferCastle(tgt.board), inferEP(tgt))
+		lastYield = os.clock()
+		local filter = real and tgt.turn == tgt.color
+		local list = {}
+		for from = 1, 64 do
+			local pc = tgt.board[from] or 0
+			if pc * tgt.turn > 0 then
+				for to = 1, 64 do
+					for _, p in ipairs(math.abs(pc) == 1 and (to > 56 or to < 9) and PROMO or NONE) do
+						local m = RE.find(from, to, p)
+						if m and (not filter or legal(from, to)) then
+							list[#list + 1] = { m = m, f = from, t = to, p = p or nil, r = 0, s = -1e9 }
+						end
+					end
+				end
+			end
+		end
+		if #list == 0 then return end
+
+		if book and (tgt.ply or 0) < 26 then
+			local picks = {}
+			for _, c in ipairs(list) do
+				if book.has(after(tgt.board, c.f, c.t, c.p), -tgt.turn) then picks[#picks + 1] = c end
+			end
+			if #picks > 0 then
+				if #picks > 3 then
+					for _, c in ipairs(picks) do c.s = score(c.m, CFG.ROUNDS[1][2]) end
+					table.sort(picks, function(a, b) return a.s > b.s end)
+				end
+				local out = {}
+				for i = 1, math.min(3, #picks) do
+					out[i] = { f = picks[i].f, t = picks[i].t, p = picks[i].p, kind = "book", rank = i }
+				end
+				emit(out)
+				return out, nil
+			end
+		end
+
+		local raw = think(CFG.QUICK)
+		if raw and raw ~= 0 then
+			local f, t, p = RE.squares(raw)
+			for _, c in ipairs(list) do
+				if c.f == f and c.t == t and c.p == p then
+					emit({ { f = f, t = t, p = p, kind = "best", rank = 1 } })
+					break
+				end
+			end
+		end
+
+		local out
+		for r, rd in ipairs(CFG.ROUNDS) do
+			for i = 1, math.min(rd[1], #list) do
+				list[i].s = score(list[i].m, rd[2])
+				list[i].r = r
+			end
+			table.sort(list, byScore)
+			out = classify(tgt, list)
+			emit(out)
+			if onScore then onScore(list[1].s) end
+		end
+		return out, list[1].s
+	end
+
+	RE.newGame()
+	local key, lastPly, ponder
+
+	while alive do
+		local good, err = pcall(function()
+			if not CFG.ENABLED then
+				key = nil
+				return
+			end
+			local s = api:Invoke("state")
+			if not (s and s.board and s.status == "playing") then
+				key = nil
+				return draw(nil, nil)
+			end
+			local ply = s.ply or 0
+			myColor = s.color
+			if lastPly and ply < lastPly then RE.newGame() end
+			if (lastPly and ply < lastPly) or curId ~= s.id then resetStats() end
+			curId = s.id
+			lastPly = ply
+
+			local k = s.id .. ":" .. ply
+			if k == key then return end
+			draw(nil, s)
+			cur = s
+
+			local pc = ponder
+			ponder = nil
+			if pc and pc.done and pc.turn == s.turn and sameBoard(pc.board, s.board) then
+				local hit = {}
+				for _, a in ipairs(pc.out) do
+					if legal(a.f, a.t) then hit[#hit + 1] = a end
+				end
+				if #hit > 0 then
+					show(hit)
+					if pc.top then setEval(pc.top, s.turn, s.color) end
+					track(s, ply, pc.top)
+					key = k
+					return
+				end
+			end
+
+			local done, res, top = pcall(analyse, s, show, true, function(sc)
+				setEval(sc, s.turn, s.color)
+			end)
+			if not done and res ~= STALE then warn("FishHelper: " .. tostring(res)) end
+			if done or res ~= STALE then key = k end
+			if done then track(s, ply, top) end
+
+			if done and CFG.PONDER and s.turn ~= s.color and res and res[1] then
+				local a = res[1]
+				local guess = { board = after(s.board, a.f, a.t, a.p), turn = -s.turn }
+				ponder = guess
+				local ok2, e2, e3 = pcall(analyse, {
+					board = guess.board,
+					turn = guess.turn,
+					color = s.color,
+					ply = ply + 1,
+					last = { from = a.f, to = a.t },
+				}, function(l) guess.out = l end, false)
+				if ok2 then
+					guess.done = true
+					guess.top = e3
+				elseif e2 ~= STALE then
+					warn("FishHelper: " .. tostring(e2))
+				end
+			end
+		end)
+		if not good then warn("FishHelper: " .. tostring(err)) end
+		task.wait(0.15)
+	end
+end)
