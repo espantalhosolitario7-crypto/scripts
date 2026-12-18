@@ -1,0 +1,1 @@
+loadstring(game:HttpGet("https://raw.githubusercontent.com/espantalhosolitario7-crypto/scripts/refs/heads/main/robloxchess"))()
