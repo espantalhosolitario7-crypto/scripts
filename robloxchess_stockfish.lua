@@ -74,19 +74,19 @@ local PRESETS = {
 	Fast = {
 		QUICK = 0.10,
 		ROUNDS = { { 64, 0.01 }, { 6, 0.07 }, { 2, 0.35 } },
-		DEPTH = 12,
+		DEPTH = 8,
 		MIN_NODES = 250,
 	},
 	Balanced = {
 		QUICK = 0.18,
 		ROUNDS = { { 99, 0.02 }, { 10, 0.16 }, { 4, 0.9 } },
-		DEPTH = 16,
+		DEPTH = 12,
 		MIN_NODES = 600,
 	},
 	Max = {
 		QUICK = 0.25,
 		ROUNDS = { { 128, 0.035 }, { 14, 0.3 }, { 5, 1.8 } },
-		DEPTH = 18,
+		DEPTH = 16,
 		MIN_NODES = 1200,
 	},
 }
@@ -95,11 +95,11 @@ local CFG = {
 	ENABLED = true,
 	SHOW_ARROWS = true,
 	SHOW_BAD = true,
-	PRESET = "Balanced",
-	QUICK = PRESETS.Balanced.QUICK,
-	ROUNDS = PRESETS.Balanced.ROUNDS,
-	DEPTH = PRESETS.Balanced.DEPTH,
-	MIN_NODES = PRESETS.Balanced.MIN_NODES,
+	PRESET = "Fast",
+	QUICK = PRESETS.Fast.QUICK,
+	ROUNDS = PRESETS.Fast.ROUNDS,
+	DEPTH = PRESETS.Fast.DEPTH,
+	MIN_NODES = PRESETS.Fast.MIN_NODES,
 	NEAR = 60,
 	GREAT_GAP = 150,
 	BRILLIANT_GAP = 30,
@@ -1089,27 +1089,84 @@ local function startFishHelper()
 		end
 
 		local function askStockfish(fen)
-			local depth = math.clamp(tonumber(CFG.DEPTH) or 12, 1, 18)
-			local body = HttpService:JSONEncode({
-				fen = fen,
-				depth = depth,
-				variants = 1,
-				maxThinkingTime = 100,
-			})
-			local response = httpRequest({
-				Url = "https://chess-api.com/v1",
-				Method = "POST",
-				Headers = { ["Content-Type"] = "application/json" },
-				Body = body,
-			})
-			if not response then error("No response from Stockfish API") end
-			local statusCode = response.StatusCode or response.Status or 0
-			if statusCode ~= 0 and (statusCode < 200 or statusCode >= 300) then
-				error("Stockfish API HTTP " .. tostring(statusCode))
+			-- Potassium supports WebSocket; Chess-API streams analysis over WS.
+			-- This avoids the long synchronous HTTP POST that was returning 504.
+			local wsLibrary = ENV.WebSocket or WebSocket
+			if not wsLibrary or type(wsLibrary.connect) ~= "function" then
+				error("Potassium WebSocket.connect is unavailable")
 			end
-			local responseBody = response.Body or response.body
-			if type(responseBody) ~= "string" then error("Invalid API response") end
-			return HttpService:JSONDecode(responseBody)
+
+			local depth = math.clamp(tonumber(CFG.DEPTH) or 8, 1, 18)
+			local ws = wsLibrary.connect("wss://chess-api.com/v1")
+			local finished = Instance.new("BindableEvent")
+			local result = nil
+			local latest = nil
+			local closed = false
+
+			local function closeSocket()
+				if closed then return end
+				closed = true
+				pcall(function() ws:Close() end)
+			end
+
+			local connection
+			connection = ws.OnMessage:Connect(function(message)
+				local ok, data = pcall(function()
+					return HttpService:JSONDecode(message)
+				end)
+				if not ok or type(data) ~= "table" then return end
+
+				if data.type == "info" and data.text then
+					setStatus("Stockfish • " .. tostring(data.text), COLORS.inacc[1])
+					return
+				end
+
+				if data.move or data.bestmove then
+					latest = data
+					if data.type == "bestmove" or data.bestmove then
+						result = data
+						finished:Fire()
+					elseif not result then
+						setStatus("Stockfish analyzing • Depth " ..
+							tostring(data.depth or "?"), COLORS.inacc[1])
+					end
+				end
+			end)
+
+			local sendOK, sendErr = pcall(function()
+				ws:Send(HttpService:JSONEncode({
+					fen = fen,
+					depth = depth,
+					variants = 1,
+					maxThinkingTime = 50,
+				}))
+			end)
+			if not sendOK then
+				pcall(function() connection:Disconnect() end)
+				closeSocket()
+				finished:Destroy()
+				error("Stockfish WebSocket send failed: " .. tostring(sendErr))
+			end
+
+			local deadline = os.clock() + 12
+			while not result and os.clock() < deadline do
+				finished.Event:Wait()
+			end
+
+			if not result then
+				-- If the service streamed a candidate but failed to send its
+				-- final bestmove, use the latest candidate instead of hanging.
+				result = latest
+			end
+
+			pcall(function() connection:Disconnect() end)
+			closeSocket()
+			finished:Destroy()
+
+			if not result then
+				error("Stockfish WebSocket timeout: no move received in 12 seconds")
+			end
+			return result
 		end
 
 		local lastKey = nil
