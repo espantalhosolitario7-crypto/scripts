@@ -1026,7 +1026,7 @@ local function startFishHelper()
 
 		if type(httpRequest) ~= "function" then
 			setStatus("Executor HTTP request unavailable", Color3.fromRGB(235, 95, 105))
-			Hub.Log("Stockfish needs executor request/http_request support.")
+			Hub.Log("Potassium request() support is required to reach 127.0.0.1:8765.")
 			return
 		end
 
@@ -1049,7 +1049,133 @@ local function startFishHelper()
 			return (rank - 1) * 8 + file + 1
 		end
 
+		-- Position metadata is tracked from the initial board. If the script starts
+		-- after the game has already begun, rights are conservatively disabled.
+		local positionMeta = {
+			board = nil, ply = nil, castle = "-", ep = "-", halfmove = 0,
+		}
+
+		local function isInitialPosition(board)
+			local back = { 4, 2, 3, 5, 6, 3, 2, 4 }
+			for i = 1, 8 do
+				if board[i] ~= back[i] or board[i + 8] ~= 1 then return false end
+				if board[57 + i - 1] ~= -back[i] or board[49 + i - 1] ~= -1 then return false end
+			end
+			for i = 17, 48 do if (board[i] or 0) ~= 0 then return false end end
+			return true
+		end
+
+		local function boardCopy(board)
+			local out = table.create(64)
+			for i = 1, 64 do out[i] = board[i] or 0 end
+			return out
+		end
+
+		local function detectDelta(oldBoard, newBoard)
+			local removed, added = {}, {}
+			for i = 1, 64 do
+				local a, b = oldBoard[i] or 0, newBoard[i] or 0
+				if a ~= b then
+					if a ~= 0 then removed[#removed + 1] = { square = i, piece = a } end
+					if b ~= 0 then added[#added + 1] = { square = i, piece = b } end
+				end
+			end
+			-- A normal move has one removed and one added piece. Captures still
+			-- have this shape because the captured piece is replaced on its square.
+			-- En-passant has two removed and one added; castling has two of each.
+			local from, to, movingPiece
+			for _, r in ipairs(removed) do
+				for _, a in ipairs(added) do
+					if math.abs(r.piece) == math.abs(a.piece) or
+						(math.abs(r.piece) == 1 and math.abs(a.piece) == 5) or
+						(math.abs(r.piece) == 1 and math.abs(a.piece) == 4) or
+						(math.abs(r.piece) == 1 and math.abs(a.piece) == 3) or
+						(math.abs(r.piece) == 1 and math.abs(a.piece) == 2) then
+						if not from or (math.abs(r.piece) == 6) then
+							from, to, movingPiece = r.square, a.square, r.piece
+						end
+					end
+				end
+			end
+			if from and to then return from, to, movingPiece end
+			return nil
+		end
+
+		local function updatePositionMeta(s)
+			local ply = tonumber(s.ply) or 0
+			local board = boardCopy(s.board)
+			if not positionMeta.board then
+				positionMeta.board = board
+				positionMeta.ply = ply
+				if isInitialPosition(board) and ply == 0 then
+					positionMeta.castle = "KQkq"
+					positionMeta.ep = "-"
+					positionMeta.halfmove = 0
+				else
+					positionMeta.castle = "-"
+					positionMeta.ep = "-"
+					positionMeta.halfmove = 0
+				end
+				return
+			end
+			if ply == positionMeta.ply then return end
+			local delta = ply - (positionMeta.ply or ply)
+			if delta ~= 1 then
+				-- We missed one or more board states; never guess castling/en-passant.
+				positionMeta.castle = "-"
+				positionMeta.ep = "-"
+				positionMeta.halfmove = 0
+				positionMeta.board = board
+				positionMeta.ply = ply
+				return
+			end
+
+			local from, to, piece = detectDelta(positionMeta.board, board)
+			local castle = positionMeta.castle
+			local ep = "-"
+			if from and to and piece then
+				local kind = math.abs(piece)
+				if kind == 6 then
+					if piece > 0 then
+						castle = string.gsub(castle, "[KQ]", "")
+					else
+						castle = string.gsub(castle, "[kq]", "")
+					end
+				elseif kind == 4 then
+					if from == 1 then castle = string.gsub(castle, "Q", "")
+					elseif from == 8 then castle = string.gsub(castle, "K", "")
+					elseif from == 57 then castle = string.gsub(castle, "q", "")
+					elseif from == 64 then castle = string.gsub(castle, "k", "") end
+				end
+
+				-- Capturing a rook on its original square also removes that right.
+				local captured = positionMeta.board[to] or 0
+				if captured == 4 and to == 1 then castle = string.gsub(castle, "Q", "") end
+				if captured == 4 and to == 8 then castle = string.gsub(castle, "K", "") end
+				if captured == -4 and to == 57 then castle = string.gsub(castle, "q", "") end
+				if captured == -4 and to == 64 then castle = string.gsub(castle, "k", "") end
+
+				if kind == 1 and math.abs(to - from) == 16 then
+					ep = squareName((from + to) // 2)
+				end
+				if kind == 1 or captured ~= 0 or
+					(kind == 1 and (to % 8) ~= (from % 8)) then
+					positionMeta.halfmove = 0
+				else
+					positionMeta.halfmove += 1
+				end
+			else
+				positionMeta.castle = "-"
+				positionMeta.halfmove = 0
+			end
+			positionMeta.castle = castle ~= "" and castle or "-"
+			positionMeta.ep = ep
+			positionMeta.board = board
+			positionMeta.ply = ply
+		end
+
 		local function makeFEN(s)
+			updatePositionMeta(s)
 			local ranks = {}
 			for rank = 8, 1, -1 do
 				local row, empty = {}, 0
@@ -1059,10 +1185,7 @@ local function startFishHelper()
 					if piece == 0 then
 						empty += 1
 					else
-						if empty > 0 then
-							row[#row + 1] = tostring(empty)
-							empty = 0
-						end
+						if empty > 0 then row[#row + 1] = tostring(empty); empty = 0 end
 						local letter = pieceLetters[math.abs(piece)]
 						if not letter then return nil end
 						if piece > 0 then letter = string.upper(letter) end
@@ -1072,101 +1195,31 @@ local function startFishHelper()
 				if empty > 0 then row[#row + 1] = tostring(empty) end
 				ranks[#ranks + 1] = table.concat(row)
 			end
-
-			local castleBits = inferCastle(s.board)
-			local castle = ""
-			if bit32.band(castleBits, 1) ~= 0 then castle ..= "K" end
-			if bit32.band(castleBits, 2) ~= 0 then castle ..= "Q" end
-			if bit32.band(castleBits, 4) ~= 0 then castle ..= "k" end
-			if bit32.band(castleBits, 8) ~= 0 then castle ..= "q" end
-			if castle == "" then castle = "-" end
-
-			local epIndex = inferEP(s)
-			local ep = epIndex and squareName(epIndex) or "-"
 			local side = s.turn == 1 and "w" or "b"
-			local fullmove = math.floor((s.ply or 0) / 2) + 1
-			return table.concat(ranks, "/") .. " " .. side .. " " .. castle .. " " .. ep .. " 0 " .. tostring(fullmove)
+			local fullmove = math.floor((tonumber(s.ply) or 0) / 2) + 1
+			return table.concat(ranks, "/") .. " " .. side .. " " ..
+				positionMeta.castle .. " " .. positionMeta.ep .. " " ..
+				tostring(positionMeta.halfmove) .. " " .. tostring(fullmove)
 		end
 
 		local function askStockfish(fen)
-			-- Potassium supports WebSocket; Chess-API streams analysis over WS.
-			-- This avoids the long synchronous HTTP POST that was returning 504.
-			local wsLibrary = ENV.WebSocket or WebSocket
-			if not wsLibrary or type(wsLibrary.connect) ~= "function" then
-				error("Potassium WebSocket.connect is unavailable")
+			local depth = math.clamp(tonumber(CFG.DEPTH) or 12, 1, 18)
+			local body = HttpService:JSONEncode({ fen = fen, depth = depth, multipv = 1 })
+			local response = httpRequest({
+				Url = "http://127.0.0.1:8765/analyze",
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = body,
+			})
+			if not response then error("Local Stockfish bridge did not respond") end
+			local statusCode = response.StatusCode or response.Status or 0
+			if statusCode ~= 0 and (statusCode < 200 or statusCode >= 300) then
+				local bodyText = response.Body or response.body or ""
+				error("Local bridge HTTP " .. tostring(statusCode) .. ": " .. tostring(bodyText))
 			end
-
-			local depth = math.clamp(tonumber(CFG.DEPTH) or 8, 1, 18)
-			local ws = wsLibrary.connect("wss://chess-api.com/v1")
-			local finished = Instance.new("BindableEvent")
-			local result = nil
-			local latest = nil
-			local closed = false
-
-			local function closeSocket()
-				if closed then return end
-				closed = true
-				pcall(function() ws:Close() end)
-			end
-
-			local connection
-			connection = ws.OnMessage:Connect(function(message)
-				local ok, data = pcall(function()
-					return HttpService:JSONDecode(message)
-				end)
-				if not ok or type(data) ~= "table" then return end
-
-				if data.type == "info" and data.text then
-					setStatus("Stockfish • " .. tostring(data.text), COLORS.inacc[1])
-					return
-				end
-
-				if data.move or data.bestmove then
-					latest = data
-					if data.type == "bestmove" or data.bestmove then
-						result = data
-						finished:Fire()
-					elseif not result then
-						setStatus("Stockfish analyzing • Depth " ..
-							tostring(data.depth or "?"), COLORS.inacc[1])
-					end
-				end
-			end)
-
-			local sendOK, sendErr = pcall(function()
-				ws:Send(HttpService:JSONEncode({
-					fen = fen,
-					depth = depth,
-					variants = 1,
-					maxThinkingTime = 50,
-				}))
-			end)
-			if not sendOK then
-				pcall(function() connection:Disconnect() end)
-				closeSocket()
-				finished:Destroy()
-				error("Stockfish WebSocket send failed: " .. tostring(sendErr))
-			end
-
-			local deadline = os.clock() + 12
-			while not result and os.clock() < deadline do
-				finished.Event:Wait()
-			end
-
-			if not result then
-				-- If the service streamed a candidate but failed to send its
-				-- final bestmove, use the latest candidate instead of hanging.
-				result = latest
-			end
-
-			pcall(function() connection:Disconnect() end)
-			closeSocket()
-			finished:Destroy()
-
-			if not result then
-				error("Stockfish WebSocket timeout: no move received in 12 seconds")
-			end
-			return result
+			local responseBody = response.Body or response.body
+			if type(responseBody) ~= "string" then error("Invalid local bridge response") end
+			return HttpService:JSONDecode(responseBody)
 		end
 
 		local lastKey = nil
@@ -1194,7 +1247,7 @@ local function startFishHelper()
 				lastKey = key
 				bestMove = nil
 				draw(nil, s)
-				setStatus("Sending position to Stockfish...", COLORS.inacc[1])
+				setStatus("Analyzing locally...", COLORS.inacc[1])
 
 				local fen = makeFEN(s)
 				if not fen then error("Could not convert board to FEN") end
