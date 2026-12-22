@@ -2147,6 +2147,7 @@ local function startFishHelper()
 
 		local lastPremoveNoticePly = nil
 		local lastForcedConfirmedPly = nil
+		local forcedReplyDisplay = nil
 		local function handlePendingPremove(state)
 			local plan = pendingPremove
 			if not plan then return false end
@@ -2174,6 +2175,20 @@ local function startFishHelper()
 			local forcedText = prettyUci(plan.forcedMove.uci)
 			local replyText = prettyUci(plan.replyMove and plan.replyMove.uci)
 			lastForcedConfirmedPly = currentPly
+			if plan.replyMoves and #plan.replyMoves > 0 then
+				local choices = {}
+				for index, move in ipairs(plan.replyMoves) do
+					choices[#choices + 1] = {
+						f = move.f, t = move.t, p = move.p,
+						kind = "best", rank = index, badge = tostring(index),
+					}
+				end
+				forcedReplyDisplay = { gameId = state.id, ply = currentPly, arrows = choices }
+				draw(choices, state)
+				setPremoveText("FORCED MOVE CONFIRMED\nOpponent's only legal move: " .. forcedText .. "\nYOUR LEGAL OPTIONS: " .. tostring(#choices) .. "\nAll numbered arrows are legal moves. Choose one manually.", Color3.fromRGB(255, 190, 190))
+			else
+				forcedReplyDisplay = nil
+			end
 			if CFG.AUTO_PREMOVE and plan.replyMove then
 				local moved, why = invokeBoardMove(plan.replyMove)
 				pendingPremove = nil
@@ -2252,6 +2267,12 @@ local function startFishHelper()
 				-- A queued premove is never executed from a predicted PV. It is only
 				-- sent after the live board exactly matches the uniquely forced reply.
 				if handlePendingPremove(s) then return end
+				if forcedReplyDisplay and forcedReplyDisplay.gameId == s.id and forcedReplyDisplay.ply == (tonumber(s.ply) or 0) then
+					draw(forcedReplyDisplay.arrows, s)
+					return
+				elseif forcedReplyDisplay then
+					forcedReplyDisplay = nil
+				end
 				local key = tostring(s.id) .. ":" .. tostring(s.ply or 0)
 				if key == lastKey then return end
 				lastKey = key
@@ -2294,13 +2315,18 @@ local function startFishHelper()
 									sourceBoard = boardCopy(s.board),
 									forcedMove = forcedMove,
 									replyMove = replyMove,
+									replyMoves = {},
 								}
+								for _, uci in ipairs(forcedData.reply_moves or {}) do
+									local parsed = parseUciMove(uci)
+									if parsed then table.insert(pendingPremove.replyMoves, parsed) end
+								end
 								-- Before the opponent moves, show only their verified forced move in scarlet.
 								-- After the board confirms it, live analysis will show our best reply as arrow 2.
 								plannedArrows = {
 									{ f = forcedMove.f, t = forcedMove.t, p = forcedMove.p, kind = "forced", rank = 1, badge = "1" },
 								}
-								setPremoveText("UNIQUE LEGAL REPLY FOUND\nRED 1: opponent must play " .. prettyUci(forcedData.opponent_move) .. "\nNEXT BEST REPLY: " .. (replyMove and prettyUci(forcedData.premove) or "no legal reply") .. "\nArrow 2 appears after the forced move is played. " .. (CFG.AUTO_PREMOVE and "Auto Premove ARMED" or "Auto Premove OFF"), Color3.fromRGB(255, 170, 170))
+								setPremoveText("ONE LEGAL OPPONENT MOVE\nRED ARROW: " .. prettyUci(forcedData.opponent_move) .. "\nAfter it is played, all " .. tostring(#pendingPremove.replyMoves) .. " of your legal replies will appear as numbered arrows.\nAuto Premove: " .. (CFG.AUTO_PREMOVE and "ON" or "OFF (display only)"), Color3.fromRGB(255, 170, 170))
 								Hub.Log("Unique legal reply: " .. forcedData.opponent_move .. (replyMove and ("; next best reply " .. forcedData.premove) or ""))
 							else
 								pendingPremove = nil
