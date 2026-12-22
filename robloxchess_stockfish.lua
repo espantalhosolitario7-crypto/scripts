@@ -2264,7 +2264,39 @@ local function startFishHelper()
 				end
 
 				if s.turn ~= s.color then
-					if not positionMetaReliable then
+					-- A forced mate is different from a forced single move: the opponent
+					-- may have many legal moves, but Stockfish can still find mate against
+					-- every defense. UCI mate scores are from White's perspective.
+					local mateScore = tonumber(data.mate)
+					local userWinsByMate = mateScore and ((s.color == "w" and mateScore > 0) or (s.color == "b" and mateScore < 0))
+					local opponentWinsByMate = mateScore and ((s.color == "w" and mateScore < 0) or (s.color == "b" and mateScore > 0))
+					if userWinsByMate or opponentWinsByMate then
+						pendingPremove = nil
+						local pv = {}
+						for token in string.gmatch(tostring(data.pv or ""), "%S+") do
+							if parseUciMove(token) then table.insert(pv, token) end
+							if #pv >= 24 then break end
+						end
+						plannedArrows = {}
+						if #pv >= 1 then
+							local first = parseUciMove(pv[1])
+							table.insert(plannedArrows, { f = first.f, t = first.t, p = first.p, kind = "forced", rank = 1, badge = "LINE" })
+						end
+						if #pv >= 2 then
+							local second = parseUciMove(pv[2])
+							table.insert(plannedArrows, { f = second.f, t = second.t, p = second.p, kind = "best", rank = 2, badge = "REPLY" })
+						end
+						local mateText = "M" .. tostring(math.abs(mateScore))
+						local readablePv = {}
+						for _, uci in ipairs(pv) do table.insert(readablePv, prettyUci(uci)) end
+						local lineText = (#readablePv > 0) and table.concat(readablePv, "  →  ") or "PV unavailable"
+						if userWinsByMate then
+							setPremoveText("FORCED CHECKMATE FOUND • " .. mateText .. "\nStockfish sees no defense that avoids mate at this search depth.\nBest line (UCI): " .. lineText .. "\nRED: opponent's line • GREEN: your reply.\nThe arrows are suggestions; you still play manually.", Color3.fromRGB(150, 255, 170))
+						else
+							setPremoveText("WARNING • CHECKMATE AGAINST YOU • " .. mateText .. "\nStockfish sees a forced mate against your side at this search depth.\nBest line (UCI): " .. lineText, Color3.fromRGB(255, 130, 130))
+						end
+						Hub.Log("Mate score detected: " .. tostring(data.mate) .. "; PV=" .. lineText)
+					elseif not positionMetaReliable then
 						pendingPremove = nil
 						setPremoveText("FORCED REPLY DETECTION PAUSED\nStart FishHelper from the initial position so castling and en-passant rights can be tracked safely.", Color3.fromRGB(255, 190, 190))
 					else
@@ -2308,14 +2340,7 @@ local function startFishHelper()
 								if replyMove then
 									table.insert(plannedArrows, { f = replyMove.f, t = replyMove.t, p = replyMove.p, kind = "best", rank = 2, badge = "YOUR MOVE" })
 								end
-								local sequenceText = ""
-								for index, step in ipairs(forcedData.forced_sequence or {}) do
-									local moveText = prettyUci(step.uci or "")
-									local who = step.side == "opponent" and "OPPONENT (forced)" or "YOU (recommended)"
-									sequenceText ..= "\n" .. tostring(math.ceil(index / 2)) .. (step.side == "opponent" and "A " or "B ") .. who .. ": " .. moveText
-								end
-								local pairCount = tonumber(forcedData.forced_sequence_pairs) or 1
-								setPremoveText("FORCED LINE PREVIEW • " .. tostring(pairCount) .. " PAIR(S)\nRED: opponent's forced move\nGREEN: your recommended move\n" .. sequenceText .. "\nOnly the first pair is currently actionable; the line is recalculated after every board move. Click and play manually. Nothing is executed automatically.", Color3.fromRGB(255, 170, 170))
+								setPremoveText("FORCED SEQUENCE FOUND\nRED: opponent must play " .. prettyUci(forcedData.opponent_move) .. (replyMove and ("\nGREEN: your best reply is " .. prettyUci(replyMove.uci) .. "\nYou can select/queue your move now; it will NOT be played automatically.") or "\nNo best reply was returned.") .. "\nAuto Premove: OFF (manual only)", Color3.fromRGB(255, 170, 170))
 								Hub.Log("Unique legal reply: " .. forcedData.opponent_move .. (replyMove and ("; next best reply " .. forcedData.premove) or ""))
 							else
 								pendingPremove = nil
