@@ -2173,45 +2173,27 @@ local function startFishHelper()
 			end
 
 			local forcedText = prettyUci(plan.forcedMove.uci)
-			local replyText = prettyUci(plan.replyMove and plan.replyMove.uci)
+			local replyMove = plan.replyMove
 			lastForcedConfirmedPly = currentPly
-			if plan.replyMoves and #plan.replyMoves > 0 then
-				local choices = {}
-				for index, move in ipairs(plan.replyMoves) do
-					choices[#choices + 1] = {
-						f = move.f, t = move.t, p = move.p,
-						kind = "best", rank = index, badge = tostring(index),
-					}
-				end
+			pendingPremove = nil
+			if replyMove then
+				-- Show exactly the move the player should click. Never invoke the board API:
+				-- the user must make this move manually. Returning true prevents the normal
+				-- Stockfish arrow from overwriting this response arrow in the same cycle.
+				local choices = {{
+					f = replyMove.f, t = replyMove.t, p = replyMove.p,
+					kind = "best", rank = 1, badge = "YOUR MOVE",
+				}}
 				forcedReplyDisplay = { gameId = state.id, ply = currentPly, arrows = choices }
 				draw(choices, state)
-				setPremoveText("FORCED MOVE CONFIRMED\nOpponent's only legal move: " .. forcedText .. "\nYOUR LEGAL OPTIONS: " .. tostring(#choices) .. "\nAll numbered arrows are legal moves. Choose one manually.", Color3.fromRGB(255, 190, 190))
+				setPremoveText("FORCED MOVE CONFIRMED\nOpponent: " .. forcedText .. "\nYOUR MOVE: " .. prettyUci(replyMove.uci) .. "\nClick the indicated move yourself. Nothing will be played automatically.", Color3.fromRGB(255, 190, 190))
+				Hub.Log("Forced opponent move confirmed; displaying manual reply: " .. replyMove.uci)
 			else
 				forcedReplyDisplay = nil
+				setPremoveText("FORCED MOVE CONFIRMED\nOpponent: " .. forcedText .. "\nNo legal reply was returned by Stockfish.", Color3.fromRGB(255, 190, 190))
 			end
-			if CFG.AUTO_PREMOVE and plan.replyMove then
-				local moved, why = invokeBoardMove(plan.replyMove)
-				pendingPremove = nil
-				if moved then
-					setPremoveText("FORCED REPLY CONFIRMED\nOpponent: " .. forcedText .. "\nAuto-premove played: " .. replyText, Color3.fromRGB(255, 110, 110))
-					Hub.Log("Auto-premove executed after verified unique reply: " .. plan.replyMove.uci)
-				else
-					setPremoveText("FORCED REPLY CONFIRMED, BUT MOVE FAILED\nOpponent: " .. forcedText .. "\nPremove: " .. replyText .. "\n" .. tostring(why), Color3.fromRGB(255, 150, 150))
-					Hub.Log("Auto-premove failed: " .. tostring(why))
-				end
-				lastPremoveNoticePly = currentPly
-				return moved
-			end
-
-			pendingPremove = nil
 			lastPremoveNoticePly = currentPly
-			if plan.replyMove then
-				setPremoveText("FORCED REPLY CONFIRMED\nOpponent's only legal move: " .. forcedText .. "\nYour premove: " .. replyText .. "\nAuto Premove is OFF.", Color3.fromRGB(255, 190, 190))
-			else
-				setPremoveText("FORCED REPLY CONFIRMED\nOpponent's only legal move: " .. forcedText .. "\nNo legal reply remains after that move.", Color3.fromRGB(255, 190, 190))
-			end
-			Hub.Log("Unique legal opponent reply confirmed: " .. plan.forcedMove.uci)
-			return false
+			return true
 		end
 
 		local function askStockfish(fen)
@@ -2317,12 +2299,17 @@ local function startFishHelper()
 									replyMove = replyMove,
 									replyMoves = {},
 								}
+								local replySeen = {}
 								for _, uci in ipairs(forcedData.reply_moves or {}) do
 									local parsed = parseUciMove(uci)
-									if parsed then table.insert(pendingPremove.replyMoves, parsed) end
+									if parsed and not replySeen[parsed.uci] and #pendingPremove.replyMoves < 64 then
+										replySeen[parsed.uci] = true
+										table.insert(pendingPremove.replyMoves, parsed)
+									end
 								end
 								-- Before the opponent moves, show only their verified forced move in scarlet.
-								-- After the board confirms it, live analysis will show our best reply as arrow 2.
+								-- After confirmation, only the legal replies returned for this exact
+								-- position are drawn; no opponent PV or stale arrows are reused.
 								plannedArrows = {
 									{ f = forcedMove.f, t = forcedMove.t, p = forcedMove.p, kind = "forced", rank = 1, badge = "1" },
 								}
