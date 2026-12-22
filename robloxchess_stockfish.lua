@@ -1510,17 +1510,9 @@ return Library
 		refreshAcc()
 		Hub.Log("Statistics reset.")
 	end})
-	Options:AddParagraph({Title = "Move assistance", Description = "Best-move hints remain visual. Automatic moves are only allowed by the separate forced-only premove switch.", Tab = chess})
+	Options:AddParagraph({Title = "Move assistance", Description = "All suggested moves are visual only. FishHelper never plays a move automatically.", Tab = chess})
 	Options:AddSection({Name = "FORCED REPLY / PREMOVE", Tab = chess})
-	Options:AddParagraph({Title = "Unique legal reply detection", Description = "When the opponent has exactly ONE legal move, a scarlet arrow (1) marks it. After the board confirms that move, Stockfish analyzes the live position and shows your best reply as green arrow (2).", Tab = chess})
-	Options:AddToggle({Title = "Auto Premove (forced-only)", Description = "When enabled, execute your prepared reply only after the board confirms the opponent played the single legal move. Defaults OFF.", Default = CFG.AUTO_PREMOVE, Tab = chess, Callback = function(v)
-		CFG.AUTO_PREMOVE = v == true
-		if not CFG.AUTO_PREMOVE then
-			Hub.Log("Auto Premove disabled; forced replies will be displayed only.")
-		else
-			Hub.Log("Auto Premove enabled (unique legal replies only).")
-		end
-	end})
+	Options:AddParagraph({Title = "Unique legal reply detection", Description = "When the opponent has exactly ONE legal move, a scarlet arrow marks that forced move and a green arrow immediately shows your best reply, before the opponent moves. Both are visual hints; you make every move yourself.", Tab = chess})
 
 	-- SETTINGS: all existing CFG options are connected to their real variables.
 	Options:AddSection({Name = "ENGINE PRESET", Tab = settings})
@@ -2307,13 +2299,23 @@ local function startFishHelper()
 										table.insert(pendingPremove.replyMoves, parsed)
 									end
 								end
-								-- Before the opponent moves, show only their verified forced move in scarlet.
-								-- After confirmation, only the legal replies returned for this exact
-								-- position are drawn; no opponent PV or stale arrows are reused.
+								-- Show the forced opponent move AND our best reply immediately.
+								-- The reply arrow is intentionally predictive: it is the move to
+								-- click/queue now, before the opponent plays the red-arrow move.
 								plannedArrows = {
-									{ f = forcedMove.f, t = forcedMove.t, p = forcedMove.p, kind = "forced", rank = 1, badge = "1" },
-								}
-								setPremoveText("ONE LEGAL OPPONENT MOVE\nRED ARROW: " .. prettyUci(forcedData.opponent_move) .. "\nAfter it is played, all " .. tostring(#pendingPremove.replyMoves) .. " of your legal replies will appear as numbered arrows.\nAuto Premove: " .. (CFG.AUTO_PREMOVE and "ON" or "OFF (display only)"), Color3.fromRGB(255, 170, 170))
+								{ f = forcedMove.f, t = forcedMove.t, p = forcedMove.p, kind = "forced", rank = 1, badge = "OPPONENT" },
+							}
+								if replyMove then
+									table.insert(plannedArrows, { f = replyMove.f, t = replyMove.t, p = replyMove.p, kind = "best", rank = 2, badge = "YOUR MOVE" })
+								end
+								local sequenceText = ""
+								for index, step in ipairs(forcedData.forced_sequence or {}) do
+									local moveText = prettyUci(step.uci or "")
+									local who = step.side == "opponent" and "OPPONENT (forced)" or "YOU (recommended)"
+									sequenceText ..= "\n" .. tostring(math.ceil(index / 2)) .. (step.side == "opponent" and "A " or "B ") .. who .. ": " .. moveText
+								end
+								local pairCount = tonumber(forcedData.forced_sequence_pairs) or 1
+								setPremoveText("FORCED LINE PREVIEW • " .. tostring(pairCount) .. " PAIR(S)\nRED: opponent's forced move\nGREEN: your recommended move\n" .. sequenceText .. "\nOnly the first pair is currently actionable; the line is recalculated after every board move. Click and play manually. Nothing is executed automatically.", Color3.fromRGB(255, 170, 170))
 								Hub.Log("Unique legal reply: " .. forcedData.opponent_move .. (replyMove and ("; next best reply " .. forcedData.premove) or ""))
 							else
 								pendingPremove = nil
