@@ -107,6 +107,7 @@ local CFG = {
 	LOSING = -150,
 	SAC = 2,
 	PONDER = true,
+	AUTO_PREMOVE = false, -- opt-in: only execute after a verified unique legal opponent reply
 }
 
 local VAL = { [0] = 0, 1, 3, 3, 5, 9, 0 }
@@ -120,6 +121,7 @@ local COLORS = {
 	great     = { Color3.fromRGB(58, 128, 235),  "!"  },
 	excellent = { Color3.fromRGB(145, 220, 110), "2"  },
 	best      = { Color3.fromRGB(150, 188, 75),  "★"  },
+	forced    = { Color3.fromRGB(255, 36, 0),     "!"  }, -- mandatory opponent move: scarlet red
 	good      = { Color3.fromRGB(120, 175, 90),  "✓"  },
 	inacc     = { Color3.fromRGB(240, 200, 60),  "?"  },
 	mistake   = { Color3.fromRGB(235, 130, 40),  "??" },
@@ -130,6 +132,7 @@ if ENV.__FishHelperStop then pcall(ENV.__FishHelperStop) end
 
 local alive, layer, folder, ui, spinConn, loopTask = true, nil, nil, nil, nil, nil
 local bestMove, apiRef = nil, nil
+local pendingPremove = nil
 local evalCache = {}
 
 local function clearVisuals()
@@ -1395,7 +1398,7 @@ return Library
 	local liveCard = Instance.new("Frame")
 	liveCard.Name = "LiveAnalysisContrastCard"
 	liveCard.Position = UDim2.fromOffset(2, 2)
-	liveCard.Size = UDim2.new(1, -4, 0, 184)
+	liveCard.Size = UDim2.new(1, -4, 0, 270)
 	liveCard.BackgroundColor3 = Color3.fromRGB(24, 25, 34)
 	liveCard.BackgroundTransparency = 0.12
 	liveCard.BorderSizePixel = 0
@@ -1458,9 +1461,15 @@ return Library
 	bAcc.ZIndex = 4
 	local lastLbl = label(chess, "LastMove", "Last move: --", 136, Color3.fromRGB(245, 245, 250))
 	lastLbl.ZIndex = 4
+	local premoveResultLbl = label(chess, "ForcedReplyResult", "FORCED REPLY / PREMOVE\nWaiting for the opponent's turn. The script checks every legal reply, not the engine's principal variation.", 166, Color3.fromRGB(255, 236, 236))
+	premoveResultLbl.Size = UDim2.new(1, -18, 0, 96)
+	premoveResultLbl.TextSize = 12
+	premoveResultLbl.TextWrapped = true
+	premoveResultLbl.TextYAlignment = Enum.TextYAlignment.Top
+	premoveResultLbl.ZIndex = 4
 
 	Options:AddSection({Name = "SATELLA OVERVIEW", Tab = chess})
-	Options:AddParagraph({Title = "Local Stockfish", Description = "Connected through the local bridge at 127.0.0.1:8765. Live evaluation and best-move hints appear below.", Tab = chess})
+	Options:AddParagraph({Title = "Local Stockfish", Description = "Connected through the local bridge at 127.0.0.1:8765. Live evaluation, best-move hints, and forced-only premove detection appear below.", Tab = chess})
 	Options:AddParagraph({Title = "Quick controls", Description = "Use the controls below to pause analysis, clear board arrows, or reset the session statistics.", Tab = chess})
 
 	Options:AddSection({Name = "CHAT / ACTIVITY", Tab = chatTab})
@@ -1501,7 +1510,17 @@ return Library
 		refreshAcc()
 		Hub.Log("Statistics reset.")
 	end})
-	Options:AddParagraph({Title = "Move assistance", Description = "The script displays the engine's best-move hint. It does not move pieces automatically.", Tab = chess})
+	Options:AddParagraph({Title = "Move assistance", Description = "Best-move hints remain visual. Automatic moves are only allowed by the separate forced-only premove switch.", Tab = chess})
+	Options:AddSection({Name = "FORCED REPLY / PREMOVE", Tab = chess})
+	Options:AddParagraph({Title = "Unique legal reply detection", Description = "When the opponent has exactly ONE legal move, a scarlet arrow (1) marks it. After the board confirms that move, Stockfish analyzes the live position and shows your best reply as green arrow (2).", Tab = chess})
+	Options:AddToggle({Title = "Auto Premove (forced-only)", Description = "When enabled, execute your prepared reply only after the board confirms the opponent played the single legal move. Defaults OFF.", Default = CFG.AUTO_PREMOVE, Tab = chess, Callback = function(v)
+		CFG.AUTO_PREMOVE = v == true
+		if not CFG.AUTO_PREMOVE then
+			Hub.Log("Auto Premove disabled; forced replies will be displayed only.")
+		else
+			Hub.Log("Auto Premove enabled (unique legal replies only).")
+		end
+	end})
 
 	-- SETTINGS: all existing CFG options are connected to their real variables.
 	Options:AddSection({Name = "ENGINE PRESET", Tab = settings})
@@ -1582,7 +1601,8 @@ return Library
 
 	local screen = ENV.__LateScreen
 	ui = {gui = screen, statusLbl = statusLbl, statusDot = nil, evalText = evalText, chatOutput = chatOutput,
-		evalFill = evalFill, wAcc = wAcc, bAcc = bAcc, lastLbl = lastLbl, logsLbl = logsLbl}
+		evalFill = evalFill, wAcc = wAcc, bAcc = bAcc, lastLbl = lastLbl, logsLbl = logsLbl,
+		premoveResultLbl = premoveResultLbl}
 	return ui
 end
 
@@ -1641,6 +1661,7 @@ end
 -- BOARD ARROWS
 ------------------------------------------------------------
 local function labelOf(a)
+	if a.badge then return tostring(a.badge) end
 	if a.mate then return "M" .. a.mate end
 	local c = COLORS[a.kind] or COLORS.best
 	return c[2] .. (PROMO_LETTER[a.p] and ("=" .. PROMO_LETTER[a.p]) or "")
@@ -1907,6 +1928,10 @@ local function startFishHelper()
 		local positionMeta = {
 			board = nil, ply = nil, castle = "-", ep = "-", halfmove = 0,
 		}
+		-- Forced-only premoves require exact castling/en-passant history. If the
+		-- helper starts mid-game or misses a ply, we disable auto execution rather
+		-- than risk treating an incomplete FEN as a complete legal-move list.
+		local positionMetaReliable = false
 
 		local function isInitialPosition(board)
 			local back = { 4, 2, 3, 5, 6, 3, 2, 4 }
@@ -1964,10 +1989,12 @@ local function startFishHelper()
 					positionMeta.castle = "KQkq"
 					positionMeta.ep = "-"
 					positionMeta.halfmove = 0
+					positionMetaReliable = true
 				else
 					positionMeta.castle = "-"
 					positionMeta.ep = "-"
 					positionMeta.halfmove = 0
+					positionMetaReliable = false
 				end
 				return
 			end
@@ -1975,6 +2002,7 @@ local function startFishHelper()
 			local delta = ply - (positionMeta.ply or ply)
 			if delta ~= 1 then
 				-- We missed one or more board states; never guess castling/en-passant.
+				positionMetaReliable = false
 				positionMeta.castle = "-"
 				positionMeta.ep = "-"
 				positionMeta.halfmove = 0
@@ -1984,6 +2012,9 @@ local function startFishHelper()
 			end
 
 			local from, to, piece = detectDelta(positionMeta.board, board)
+			if not from or not to or not piece then
+				positionMetaReliable = false
+			end
 			local castle = positionMeta.castle
 			local ep = "-"
 			if from and to and piece then
@@ -2055,6 +2086,119 @@ local function startFishHelper()
 				tostring(positionMeta.halfmove) .. " " .. tostring(fullmove)
 		end
 
+		local function parseUciMove(uci)
+			if type(uci) ~= "string" or #uci < 4 then return nil end
+			local from = squareIndex(string.sub(uci, 1, 2))
+			local to = squareIndex(string.sub(uci, 3, 4))
+			if not from or not to then return nil end
+			local promotionChar = string.sub(uci, 5, 5):lower()
+			local promotion = ({ q = 5, r = 4, b = 3, n = 2 })[promotionChar]
+			return { f = from, t = to, p = promotion, uci = uci }
+		end
+
+		local function prettyUci(uci)
+			local move = parseUciMove(uci)
+			if not move then return tostring(uci or "?") end
+			local text = squareName(move.f) .. "-" .. squareName(move.t)
+			if move.p then text ..= "=" .. string.upper(string.sub(uci, 5, 5)) end
+			return text
+		end
+
+		local function askForcedReply(fen)
+			local response = httpRequest({
+				Url = "http://127.0.0.1:8765/forced_reply",
+				Method = "POST",
+				Timeout = 220,
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({
+					fen = fen,
+					depth = math.clamp(tonumber(CFG.DEPTH) or 12, 1, 18),
+				}),
+			})
+			if not response then error("Forced-reply bridge did not respond") end
+			local code = response.StatusCode or response.Status or 0
+			local body = response.Body or response.body
+			if code ~= 0 and (code < 200 or code >= 300) then
+				error("Forced-reply HTTP " .. tostring(code) .. ": " .. tostring(body or ""))
+			end
+			if type(body) ~= "string" then error("Invalid forced-reply response") end
+			return HttpService:JSONDecode(body)
+		end
+
+		local function invokeBoardMove(move)
+			if not apiRef or not move then return false, "Board API or move unavailable" end
+			local ok, result = pcall(function()
+				return apiRef:Invoke("play", move.f, move.t, move.p)
+			end)
+			if ok and result ~= false then return true end
+			local fallbackOk, fallbackResult = pcall(function()
+				return apiRef:Invoke("move", move.f, move.t, move.p)
+			end)
+			if fallbackOk and fallbackResult ~= false then return true end
+			return false, tostring(result or fallbackResult or "Board API rejected the move")
+		end
+
+		local function setPremoveText(text, color)
+			if ui and ui.premoveResultLbl and ui.premoveResultLbl.Parent then
+				ui.premoveResultLbl.Text = text
+				ui.premoveResultLbl.TextColor3 = color or Color3.fromRGB(255, 236, 236)
+			end
+		end
+
+		local lastPremoveNoticePly = nil
+		local lastForcedConfirmedPly = nil
+		local function handlePendingPremove(state)
+			local plan = pendingPremove
+			if not plan then return false end
+			local currentPly = tonumber(state.ply) or 0
+			if state.id ~= plan.gameId then
+				pendingPremove = nil
+				setPremoveText("PREMOVE CANCELLED\nThe game changed.")
+				return false
+			end
+			if currentPly <= plan.sourcePly then return false end
+			if currentPly ~= plan.expectedPly then
+				pendingPremove = nil
+				setPremoveText("PREMOVE CANCELLED\nThe position advanced before the expected forced reply.")
+				return false
+			end
+
+			local expectedBoard = after(plan.sourceBoard, plan.forcedMove.f, plan.forcedMove.t, plan.forcedMove.p)
+			local isOurTurn = state.turn == plan.playerColor
+			if not isOurTurn or not sameBoard(expectedBoard, state.board) then
+				pendingPremove = nil
+				setPremoveText("PREMOVE CANCELLED\nThe opponent did not play the verified unique legal move.", Color3.fromRGB(255, 160, 160))
+				return false
+			end
+
+			local forcedText = prettyUci(plan.forcedMove.uci)
+			local replyText = prettyUci(plan.replyMove and plan.replyMove.uci)
+			lastForcedConfirmedPly = currentPly
+			if CFG.AUTO_PREMOVE and plan.replyMove then
+				local moved, why = invokeBoardMove(plan.replyMove)
+				pendingPremove = nil
+				if moved then
+					setPremoveText("FORCED REPLY CONFIRMED\nOpponent: " .. forcedText .. "\nAuto-premove played: " .. replyText, Color3.fromRGB(255, 110, 110))
+					Hub.Log("Auto-premove executed after verified unique reply: " .. plan.replyMove.uci)
+				else
+					setPremoveText("FORCED REPLY CONFIRMED, BUT MOVE FAILED\nOpponent: " .. forcedText .. "\nPremove: " .. replyText .. "\n" .. tostring(why), Color3.fromRGB(255, 150, 150))
+					Hub.Log("Auto-premove failed: " .. tostring(why))
+				end
+				lastPremoveNoticePly = currentPly
+				return moved
+			end
+
+			pendingPremove = nil
+			lastPremoveNoticePly = currentPly
+			if plan.replyMove then
+				setPremoveText("FORCED REPLY CONFIRMED\nOpponent's only legal move: " .. forcedText .. "\nYour premove: " .. replyText .. "\nAuto Premove is OFF.", Color3.fromRGB(255, 190, 190))
+			else
+				setPremoveText("FORCED REPLY CONFIRMED\nOpponent's only legal move: " .. forcedText .. "\nNo legal reply remains after that move.", Color3.fromRGB(255, 190, 190))
+			end
+			Hub.Log("Unique legal opponent reply confirmed: " .. plan.forcedMove.uci)
+			return false
+		end
+
 		local function askStockfish(fen)
 			local depth = math.clamp(tonumber(CFG.DEPTH) or 12, 1, 18)
 			local body = HttpService:JSONEncode({
@@ -2090,16 +2234,24 @@ local function startFishHelper()
 			end
 
 			local ok, err = pcall(function()
+				local plannedArrows = nil
 				local s = api:Invoke("state")
 				if not (s and s.board and s.status == "playing") then
 					lastKey = nil
 					bestMove = nil
+					pendingPremove = nil
 					setStatus("Waiting for a game", Color3.fromRGB(255, 218, 220))
 					draw(nil, nil)
 					return
 				end
 
 				myColor = s.color
+				-- Update move-history metadata on every observed board, including the
+				-- forced reply immediately before a premove is submitted.
+				updatePositionMeta(s)
+				-- A queued premove is never executed from a predicted PV. It is only
+				-- sent after the live board exactly matches the uniquely forced reply.
+				if handlePendingPremove(s) then return end
 				local key = tostring(s.id) .. ":" .. tostring(s.ply or 0)
 				if key == lastKey then return end
 				lastKey = key
@@ -2114,6 +2266,57 @@ local function startFishHelper()
 				local current = api:Invoke("state")
 				if not (current and current.id == s.id and (current.ply or 0) == (s.ply or 0)) then
 					return -- discard an answer for an old position
+				end
+
+				if s.turn ~= s.color then
+					if not positionMetaReliable then
+						pendingPremove = nil
+						setPremoveText("FORCED REPLY DETECTION PAUSED\nStart FishHelper from the initial position so castling and en-passant rights can be tracked safely.", Color3.fromRGB(255, 190, 190))
+					else
+						local forcedOk, forcedData = pcall(askForcedReply, fen)
+						local stillCurrent = api:Invoke("state")
+						if not (stillCurrent and stillCurrent.id == s.id and (stillCurrent.ply or 0) == (s.ply or 0)) then
+							return -- do not arm a premove for a stale board position
+						end
+						if not forcedOk then
+							pendingPremove = nil
+							setPremoveText("FORCED REPLY CHECK FAILED\n" .. tostring(forcedData), Color3.fromRGB(255, 150, 150))
+							Hub.Log("Forced reply check failed: " .. tostring(forcedData))
+						elseif tonumber(forcedData.legal_move_count) == 1 and forcedData.forced == true then
+							local forcedMove = parseUciMove(forcedData.opponent_move)
+							local replyMove = parseUciMove(forcedData.premove)
+							if forcedMove then
+								pendingPremove = {
+									gameId = s.id,
+									playerColor = s.color,
+									sourcePly = tonumber(s.ply) or 0,
+									expectedPly = (tonumber(s.ply) or 0) + 1,
+									sourceBoard = boardCopy(s.board),
+									forcedMove = forcedMove,
+									replyMove = replyMove,
+								}
+								-- Before the opponent moves, show only their verified forced move in scarlet.
+								-- After the board confirms it, live analysis will show our best reply as arrow 2.
+								plannedArrows = {
+									{ f = forcedMove.f, t = forcedMove.t, p = forcedMove.p, kind = "forced", rank = 1, badge = "1" },
+								}
+								setPremoveText("UNIQUE LEGAL REPLY FOUND\nRED 1: opponent must play " .. prettyUci(forcedData.opponent_move) .. "\nNEXT BEST REPLY: " .. (replyMove and prettyUci(forcedData.premove) or "no legal reply") .. "\nArrow 2 appears after the forced move is played. " .. (CFG.AUTO_PREMOVE and "Auto Premove ARMED" or "Auto Premove OFF"), Color3.fromRGB(255, 170, 170))
+								Hub.Log("Unique legal reply: " .. forcedData.opponent_move .. (replyMove and ("; next best reply " .. forcedData.premove) or ""))
+							else
+								pendingPremove = nil
+								setPremoveText("Unique reply reported, but UCI move could not be decoded.", Color3.fromRGB(255, 150, 150))
+							end
+						else
+							pendingPremove = nil
+							local count = tonumber(forcedData.legal_move_count) or 0
+							setPremoveText(count == 0 and "NO LEGAL REPLIES\nThe position is terminal." or ("NO PREMOVE\nOpponent has " .. tostring(count) .. " legal moves; a premove is not forced."), Color3.fromRGB(225, 210, 210))
+						end
+					end
+				else
+					pendingPremove = nil
+					if lastPremoveNoticePly ~= (tonumber(s.ply) or 0) then
+						setPremoveText("YOUR TURN\nWaiting for your move. The forced-reply scanner checks the opponent's complete legal move list after your move.")
+					end
 				end
 
 				local move = data.move or data.bestmove
@@ -2134,10 +2337,20 @@ local function startFishHelper()
 				local arrow = {{
 					f = from, t = to, p = promotion,
 					kind = "best", rank = 1,
+					badge = (lastForcedConfirmedPly == (tonumber(s.ply) or 0)) and "2" or nil,
 					score = tonumber(data.centipawns) or ((tonumber(data.eval) or 0) * 100),
 					mate = tonumber(data.mate),
 				}}
-				draw(arrow, s)
+				if plannedArrows then
+					draw(plannedArrows, s)
+					-- The position is still the opponent's turn; never expose their PV as our playable best move.
+					bestMove = nil
+				else
+					draw(arrow, s)
+				end
+				if lastForcedConfirmedPly == (tonumber(s.ply) or 0) then
+					lastForcedConfirmedPly = nil
+				end
 
 				local cp = tonumber(data.centipawns) or ((tonumber(data.eval) or 0) * 100)
 				-- chess-api.com reports evaluation from White's point of view.
@@ -2166,6 +2379,7 @@ end
 local function stopFishHelper()
 	alive = false
 	bestMove = nil
+	pendingPremove = nil
 	table.clear(evalCache)
 	if loopTask then task.cancel(loopTask) loopTask = nil end
 	clearVisuals()
