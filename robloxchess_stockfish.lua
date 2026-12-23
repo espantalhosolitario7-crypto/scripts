@@ -191,71 +191,159 @@ local enterMoveBusy = false
 local setStatus -- forward declaration used by the Enter handler
 
 local function triggerBestMove()
-	if enterMoveBusy or not alive or not bestMove or not apiRef then
-		return false
-	end
+    if enterMoveBusy or not alive or not bestMove or not apiRef then
+        return false
+    end
 
-	-- Copia o lance para evitar que a análise altere bestMove durante a execução.
-	local move = {
-		f = bestMove.f,
-		t = bestMove.t,
-		p = bestMove.p,
-	}
+    local move = {
+        f = bestMove.f,
+        t = bestMove.t,
+        p = bestMove.p,
+    }
 
-	enterMoveBusy = true
+    enterMoveBusy = true
 
-	local ok, result = pcall(function()
-		return apiRef:Invoke("play", move.f, move.t, move.p)
-	end)
+    local function fail(message)
+        enterMoveBusy = false
 
-	if not ok or result == false then
-		ok, result = pcall(function()
-			return apiRef:Invoke("move", move.f, move.t, move.p)
-		end)
-	end
+        if setStatus then
+            setStatus(message, Color3.fromRGB(235, 95, 105))
+        end
 
-	enterMoveBusy = false
+        Hub.Log(message)
+        return false
+    end
 
-	if ok and result ~= false then
-		-- Evita que um segundo Enter repita o mesmo lance antes da próxima leitura do tabuleiro.
-		if bestMove and bestMove.f == move.f and bestMove.t == move.t and bestMove.p == move.p then
-			bestMove = nil
-		end
-		setStatus("Move sent • " .. tostring(move.f) .. " → " .. tostring(move.t), Color3.fromRGB(145, 220, 110))
-		Hub.Log("Enter: move sent to Board2DApi.")
-		return true
-	end
+    -- Lê o estado atual da partida.
+    local ok, state = pcall(function()
+        return apiRef:Invoke("state")
+    end)
 
-	setStatus("Move failed • Board API rejected it", Color3.fromRGB(235, 95, 105))
-	Hub.Log("Enter: Board2DApi failed to execute the suggested move.")
-	return false
+    if not ok or type(state) ~= "table" then
+        return fail("Could not read current chess state.")
+    end
+
+    if state.status ~= "playing" or not state.board then
+        return fail("No active chess game.")
+    end
+
+    -- Confirma que é a vez do jogador.
+    local expectedTurn = state.color == "w" and 1 or -1
+
+    if state.turn ~= expectedTurn then
+        return fail("It is not your turn.")
+    end
+
+    if type(state.id) ~= "number" and type(state.id) ~= "string" then
+        return fail("Invalid chess table ID.")
+    end
+
+    if type(move.f) ~= "number" or type(move.t) ~= "number"
+        or move.f < 1 or move.f > 64 or move.t < 1 or move.t > 64 then
+        return fail("Invalid move coordinates.")
+    end
+
+    local boardBefore = table.clone(state.board)
+    local oldPly = tonumber(state.ply) or 0
+    local gameId = state.id
+
+    -- Localiza o RemoteEvent de movimento.
+    local remotes = RS:FindFirstChild("ChessRemotes")
+    local remote = remotes and remotes:FindFirstChild("Move")
+
+    if not remote or not remote:IsA("RemoteEvent") then
+        return fail("ChessRemotes.Move was not found.")
+    end
+
+    -- Envia somente a melhor jogada atual.
+    local sent, sendError = pcall(function()
+        remote:FireServer(gameId, move.f, move.t, move.p)
+    end)
+
+    if not sent then
+        return fail("Move sending failed: " .. tostring(sendError))
+    end
+
+    -- Aguarda a confirmação de que o tabuleiro realmente mudou.
+    local confirmed = false
+
+    for attempt = 1, 20 do
+        task.wait(0.1)
+
+        local readOK, newState = pcall(function()
+            return apiRef:Invoke("state")
+        end)
+
+        if readOK and type(newState) == "table" then
+            if newState.id ~= gameId then
+                return fail("Game changed before move confirmation.")
+            end
+
+            local newPly = tonumber(newState.ply) or 0
+
+            if newPly > oldPly then
+                for i = 1, 64 do
+                    if (boardBefore[i] or 0) ~= (newState.board[i] or 0) then
+                        confirmed = true
+                        break
+                    end
+                end
+
+                if confirmed then
+                    break
+                end
+            end
+        end
+    end
+
+    enterMoveBusy = false
+
+    if not confirmed then
+        setStatus(
+            "Move not confirmed • check the board",
+            Color3.fromRGB(235, 95, 105)
+        )
+
+        Hub.Log("Move was sent, but board change was not confirmed.")
+        return false
+    end
+
+    if bestMove
+        and bestMove.f == move.f
+        and bestMove.t == move.t
+        and bestMove.p == move.p then
+        bestMove = nil
+    end
+
+    setStatus(
+        "Move confirmed • " .. tostring(move.f) .. " → " .. tostring(move.t),
+        Color3.fromRGB(145, 220, 110)
+    )
+
+    Hub.Log("ChessBlox move confirmed successfully.")
+
+    return true
 end
 
--- Enter executa uma única vez a melhor jogada atual. Não dispara enquanto
--- o jogador estiver digitando em uma caixa de texto da interface.
+-- Enter executa somente uma jogada por pressionamento.
 if ENV.__FishHelperEnterConnection then
-	pcall(function() ENV.__FishHelperEnterConnection:Disconnect() end)
+    pcall(function()
+        ENV.__FishHelperEnterConnection:Disconnect()
+    end)
 end
 
 ENV.__FishHelperEnterConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if input.KeyCode ~= Enum.KeyCode.Return and input.KeyCode ~= Enum.KeyCode.KeypadEnter then
-		return
-	end
-	if UserInputService:GetFocusedTextBox() then
-		return
-	end
-	triggerBestMove()
+    if input.KeyCode ~= Enum.KeyCode.Return
+        and input.KeyCode ~= Enum.KeyCode.KeypadEnter then
+        return
+    end
+
+    if UserInputService:GetFocusedTextBox() then
+        return
+    end
+
+    triggerBestMove()
 end)
-
-setStatus = function(text, col)
-	if not ui or not ui.statusLbl or not ui.statusLbl.Parent then return end
-	ui.statusLbl.Text = text
-	ui.statusLbl.TextColor3 = col or Color3.fromRGB(248, 242, 242)
-end
-
-local function buildUI()
-	if ui and ui.gui and ui.gui.Parent then return ui end
-	local lateSource = [=[
 --[[
 	User Interface Library
 	Made by Late
