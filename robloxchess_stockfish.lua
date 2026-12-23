@@ -187,12 +187,64 @@ local function fmtEval(w)
 	return string.format("%+.1f", w / 100)
 end
 
+local enterMoveBusy = false
+
 local function triggerBestMove()
-	if not bestMove or not apiRef then return false end
-	local ok = pcall(function() return apiRef:Invoke("play", bestMove.f, bestMove.t, bestMove.p) end)
-	if ok then return true end
-	return pcall(function() return apiRef:Invoke("move", bestMove.f, bestMove.t, bestMove.p) end)
+	if enterMoveBusy or not alive or not bestMove or not apiRef then
+		return false
+	end
+
+	-- Copia o lance para evitar que a análise altere bestMove durante a execução.
+	local move = {
+		f = bestMove.f,
+		t = bestMove.t,
+		p = bestMove.p,
+	}
+
+	enterMoveBusy = true
+
+	local ok, result = pcall(function()
+		return apiRef:Invoke("play", move.f, move.t, move.p)
+	end)
+
+	if not ok or result == false then
+		ok, result = pcall(function()
+			return apiRef:Invoke("move", move.f, move.t, move.p)
+		end)
+	end
+
+	enterMoveBusy = false
+
+	if ok and result ~= false then
+		-- Evita que um segundo Enter repita o mesmo lance antes da próxima leitura do tabuleiro.
+		if bestMove and bestMove.f == move.f and bestMove.t == move.t and bestMove.p == move.p then
+			bestMove = nil
+		end
+		setStatus("Move sent • " .. tostring(move.f) .. " → " .. tostring(move.t), Color3.fromRGB(145, 220, 110))
+		Hub.Log("Enter: move sent to Board2DApi.")
+		return true
+	end
+
+	setStatus("Move failed • Board API rejected it", Color3.fromRGB(235, 95, 105))
+	Hub.Log("Enter: Board2DApi failed to execute the suggested move.")
+	return false
 end
+
+-- Enter executa uma única vez a melhor jogada atual. Não dispara enquanto
+-- o jogador estiver digitando em uma caixa de texto da interface.
+if ENV.__FishHelperEnterConnection then
+	pcall(function() ENV.__FishHelperEnterConnection:Disconnect() end)
+end
+
+ENV.__FishHelperEnterConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if input.KeyCode ~= Enum.KeyCode.Return and input.KeyCode ~= Enum.KeyCode.KeypadEnter then
+		return
+	end
+	if gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+	triggerBestMove()
+end)
 
 local function setStatus(text, col)
 	if not ui or not ui.statusLbl or not ui.statusLbl.Parent then return end
