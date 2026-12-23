@@ -188,6 +188,7 @@ local function fmtEval(w)
 end
 
 local enterMoveBusy = false
+local setStatus -- forward declaration used by the Enter handler
 
 local function triggerBestMove()
 	if enterMoveBusy or not alive or not bestMove or not apiRef then
@@ -240,13 +241,13 @@ ENV.__FishHelperEnterConnection = UserInputService.InputBegan:Connect(function(i
 	if input.KeyCode ~= Enum.KeyCode.Return and input.KeyCode ~= Enum.KeyCode.KeypadEnter then
 		return
 	end
-	if gameProcessed or UserInputService:GetFocusedTextBox() then
+	if UserInputService:GetFocusedTextBox() then
 		return
 	end
 	triggerBestMove()
 end)
 
-local function setStatus(text, col)
+setStatus = function(text, col)
 	if not ui or not ui.statusLbl or not ui.statusLbl.Parent then return end
 	ui.statusLbl.Text = text
 	ui.statusLbl.TextColor3 = col or Color3.fromRGB(248, 242, 242)
@@ -1562,7 +1563,7 @@ return Library
 		refreshAcc()
 		Hub.Log("Statistics reset.")
 	end})
-	Options:AddParagraph({Title = "Move assistance", Description = "All suggested moves are visual only. FishHelper never plays a move automatically.", Tab = chess})
+	Options:AddParagraph({Title = "Move assistance", Description = "Suggested moves are visual. Press Enter or Numpad Enter to manually play the current best move. No move is played automatically.", Tab = chess})
 	Options:AddSection({Name = "FORCED REPLY / PREMOVE", Tab = chess})
 	Options:AddParagraph({Title = "Unique legal reply detection", Description = "When the opponent has exactly ONE legal move, a scarlet arrow marks that forced move and a green arrow immediately shows your best reply, before the opponent moves. Both are visual hints; you make every move yourself.", Tab = chess})
 
