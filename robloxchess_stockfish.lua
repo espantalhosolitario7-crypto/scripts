@@ -344,6 +344,16 @@ ENV.__FishHelperEnterConnection = UserInputService.InputBegan:Connect(function(i
 
     triggerBestMove()
 end)
+
+setStatus = function(text, col)
+	if not ui or not ui.statusLbl or not ui.statusLbl.Parent then return end
+	ui.statusLbl.Text = text
+	ui.statusLbl.TextColor3 = col or Color3.fromRGB(248, 242, 242)
+end
+
+local function buildUI()
+	if ui and ui.gui and ui.gui.Parent then return ui end
+	local lateSource = [=[
 --[[
 	User Interface Library
 	Made by Late
